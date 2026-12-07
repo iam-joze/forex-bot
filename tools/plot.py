@@ -6,9 +6,10 @@ from matplotlib.patches import Rectangle
 
 
 def plot_structure(df, swings, events, fvgs, start, end, path, title="", obs=None, fibs=None,
-                   highlights=None, positions=None, vlines=None):
+                    highlights=None, positions=None, vlines=None, lines=None):
     """Candles [start:end] with swings, BOS/MSS lines, validated FVG boxes, order blocks and fibs.
-    Optional: highlights (outlined boxes), positions (TradingView-style long/short boxes), vlines."""
+    Optional: highlights (outlined boxes), positions (TradingView-style long/short boxes), vlines,
+    lines (free line segments)."""
     end = min(end, len(df))
     fig, ax = plt.subplots(figsize=(16, 8))
 
@@ -79,9 +80,11 @@ def plot_structure(df, swings, events, fvgs, start, end, path, title="", obs=Non
                 continue
             col = h.get("color", "#1976d2")
             ax.add_patch(Rectangle((x0, h["bottom"]), x1 - x0, h["top"] - h["bottom"],
-                                   facecolor=col, edgecolor=col, alpha=0.28, lw=1.8, zorder=1))
-            ax.text(x0, h["top"], " " + h["label"], color=col, fontsize=9, fontweight="bold",
-                    va="bottom", clip_on=True, zorder=6)
+                                   facecolor=col, edgecolor=col, alpha=h.get("alpha", 0.28),
+                                   lw=h.get("lw", 1.8), zorder=1))
+            if h["label"]:
+                ax.text(x0, h["top"], " " + h["label"], color=col, fontsize=9, fontweight="bold",
+                        va="bottom", clip_on=True, zorder=6)
 
     if positions:                                    # TradingView long/short tool: green = TP side, red = SL side
         for p in positions:
@@ -100,6 +103,14 @@ def plot_structure(df, swings, events, fvgs, start, end, path, title="", obs=Non
                 ax.text(x1, p["tp"], f" TP {p['tp_pips']:.0f} pips" + (" (hit)" if p.get("outcome") == "TP" else ""),
                         color="#00695c", fontsize=8, va="center", clip_on=True, zorder=6)
             ax.plot([xs, x1], [p["entry"], p["entry"]], color="#455a64", lw=1.3, zorder=5)
+
+
+    if lines:                                        # free segments: dicts x0, x1, y0, y1 and optional color, ls, lw
+        for ln in lines:
+            if max(ln["x0"], ln["x1"]) < start or min(ln["x0"], ln["x1"]) >= end:
+                continue
+            ax.plot([ln["x0"], ln["x1"]], [ln["y0"], ln["y1"]], color=ln.get("color", "#455a64"),
+                    ls=ln.get("ls", "-"), lw=ln.get("lw", 1.0), zorder=4)
 
     lo = df["low"].iloc[start:end].min()
     hi = df["high"].iloc[start:end].max()
