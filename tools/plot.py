@@ -112,8 +112,24 @@ def plot_structure(df, swings, events, fvgs, start, end, path, title="", obs=Non
             ax.plot([ln["x0"], ln["x1"]], [ln["y0"], ln["y1"]], color=ln.get("color", "#455a64"),
                     ls=ln.get("ls", "-"), lw=ln.get("lw", 1.0), zorder=4)
 
-    lo = df["low"].iloc[start:end].min()
-    hi = df["high"].iloc[start:end].max()
+    lo = float(df["low"].iloc[start:end].min())
+    hi = float(df["high"].iloc[start:end].max())
+    overlay_prices = []
+    if highlights:
+        for h in highlights:
+            if h["x0"] < end and h["x1"] > start:
+                overlay_prices.extend((h.get("bottom"), h.get("top")))
+    if positions:
+        for p in positions:
+            if p["x0"] < end and p["x1"] > start:
+                overlay_prices.extend((p.get("entry"), p.get("sl"), p.get("tp")))
+    if lines:
+        for ln in lines:
+            if max(ln["x0"], ln["x1"]) >= start and min(ln["x0"], ln["x1"]) < end:
+                overlay_prices.extend((ln.get("y0"), ln.get("y1")))
+    overlay_prices = [float(v) for v in overlay_prices if v is not None and v == v]
+    if overlay_prices:
+        lo, hi = min(lo, min(overlay_prices)), max(hi, max(overlay_prices))
     pad = (hi - lo) * 0.03
     ax.set_xlim(start - 1, end + 1)
     ax.set_ylim(lo - pad, hi + pad)
