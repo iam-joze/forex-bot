@@ -1,108 +1,166 @@
 import contextlib
 import io
+import tempfile
 import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 
-from reviews.strategy.run_silver_bullet_review import print_summary
+from reviews.strategy import run_silver_bullet_review as review
 
 
-class SilverBulletReviewSummaryTests(unittest.TestCase):
-    def test_prints_zero_trade_count_when_no_orders_exist(self):
-        orders = pd.DataFrame()
-        orders.attrs["stats"] = {
-            "sweeps": 0,
-            "mss": 0,
-            "no_mss": 0,
-            "no_displacement": 0,
-            "no_fvg_or_valid_target": 0,
-            "orders": 0,
-            "filled": 0,
-            "expired": 0,
-            "unresolved_at_data_end": 0,
-        }
-        trades = pd.DataFrame(columns=["direction", "outcome"])
+class SilverBulletPositionReportTests(unittest.TestCase):
+    def make_data(self, count):
+        trades = pd.DataFrame([
+            {
+                "fill_idx": i,
+                "exit_idx": i + 2,
+                "window": "ny_am",
+                "direction": "bull" if i % 2 == 0 else "bear",
+                "entry": 1.1000 + i * 0.0001,
+                "sl": 1.0990 + i * 0.0001,
+                "tp": 1.1030 + i * 0.0001,
+                "exit_price": 1.1030 + i * 0.0001,
+                "outcome": "TP",
+                "rr": 3.0,
+                "realized_r": 3.0,
+                "bars_held": 3,
+            }
+            for i in range(count)
+        ])
+        candles = pd.DataFrame({
+            "time": pd.date_range("2026-07-15", periods=count + 3, freq="5min"),
+        })
+        return candles, trades
 
+    def test_prints_at_least_twenty_positions_when_twenty_or_more_exist(self):
+        candles, trades = self.make_data(25)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            print_summary(orders, trades)
+            shown = review.print_positions(candles, trades)
 
-        self.assertIn("trades: 0", output.getvalue().lower())
-        self.assertIn("long 0", output.getvalue().lower())
-        self.assertIn("short 0", output.getvalue().lower())
+        report = output.getvalue()
+        self.assertEqual(shown, 20)
+        self.assertIn("Positions shown: 20 / 25", report)
+        self.assertIn("Exit", report)
+        self.assertIn("Realized R", report)
 
-    def test_prints_trade_count_and_direction_breakdown(self):
-        orders = pd.DataFrame({"order_status": ["filled", "expired", "filled"]})
-        orders.attrs["stats"] = {
-            "sweeps": 4,
-            "mss": 3,
-            "no_mss": 1,
-            "no_displacement": 0,
-            "no_fvg_or_valid_target": 0,
-            "orders": 3,
-            "filled": 2,
-            "expired": 1,
-            "unresolved_at_data_end": 0,
-        }
-        trades = pd.DataFrame({
-            "direction": ["bull", "bear"],
-            "outcome": ["TP", "SL"],
-            "realized_r": [3.0, -1.0],
-            "rr": [3.0, 3.5],
-            "sl_pips": [10.0, 12.0],
-            "tp_pips": [30.0, 42.0],
-            "fvg_pips": [20.0, 50.0],
-        })
-
+    def test_prints_all_available_positions_when_fewer_than_twenty_exist(self):
+        candles, trades = self.make_data(3)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            print_summary(orders, trades)
+            shown = review.print_positions(candles, trades)
 
-        rendered = output.getvalue().lower()
-        self.assertIn("trades: 2", rendered)
-        self.assertIn("long 1", rendered)
-        self.assertIn("short 1", rendered)
-        self.assertIn("win rate", rendered)
+        self.assertEqual(shown, 3)
+        self.assertIn("Positions shown: 3 / 3", output.getvalue())
 
-    def test_chart_generation_outputs_filled_trades_not_pending_orders(self):
-        import tempfile
-        from pathlib import Path
-        from unittest.mock import patch
+    def test_reports_zero_positions_when_no_orders_filled(self):
+        candles = pd.DataFrame({"time": pd.to_datetime(["2026-07-15 00:00"])})
+        trades = pd.DataFrame(columns=["fill_idx", "exit_idx", "outcome"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            shown = review.print_positions(candles, trades)
 
-        import numpy as np
+        self.assertEqual(shown, 0)
+        self.assertIn("Positions shown: 0 / 0", output.getvalue())
+        self.assertIn("No filled positions", output.getvalue())
 
-        from reviews.strategy.run_silver_bullet_review import make_charts
 
-        df = pd.DataFrame({
-            "time": pd.date_range("2026-07-15", periods=60, freq="5min"),
-            "open": np.full(60, 1.1000),
-            "high": np.full(60, 1.1020),
-            "low": np.full(60, 1.0980),
-            "close": np.full(60, 1.1005),
-        })
-        trades = pd.DataFrame([{
-            "sweep_idx": 20, "exit_idx": 36, "outcome": "TP", "direction": "bull",
-            "fill_idx": 28, "fvg_c1": 24, "fvg_c3": 26, "fvg_bottom": 1.0990,
-            "fvg_top": 1.1000, "fvg_rank": 1, "sweep_levels": "previous_day_low=1.0975",
-            "mss_idx": 25, "selected_idx": 27, "entry": 1.1000, "sl": 1.0980,
-            "tp": 1.1060, "sl_pips": 20.0, "tp_pips": 60.0, "rr": 3.0,
-            "window": "ny_am", "time": pd.Timestamp("2026-07-15 14:20"),
-        }])
-        empty_swings = pd.DataFrame(columns=["idx", "price", "kind"])
-        empty_events = pd.DataFrame(columns=["idx", "broken_idx", "level", "type"])
-        empty_fvgs = pd.DataFrame(columns=["c1", "c3", "direction", "bottom", "top", "mitigated_idx", "status"])
-        prepared = {"sw": empty_swings, "events": empty_events, "plot_fvg": empty_fvgs}
+class SilverBulletHistoryTests(unittest.TestCase):
+    def test_history_request_is_never_less_than_one_year(self):
+        self.assertEqual(review.effective_history_days(180), 365)
+        self.assertEqual(review.effective_history_days(365), 365)
+        self.assertEqual(review.effective_history_days(730), 730)
 
-        with tempfile.TemporaryDirectory() as outdir:
-            def fake_plot(*args, **kwargs):
-                Path(args[6]).touch()
+    def test_mt5_history_expands_until_twenty_filled_positions_are_available(self):
+        now = datetime(2026, 12, 12)
+        pair = object()
+        calls = []
 
-            with patch("reviews.strategy.run_silver_bullet_review.plot_structure", side_effect=fake_plot):
-                count = make_charts(df, prepared, trades, "EURUSD", outdir, max_charts=5)
+        def fake_loader(pair_name, days, end=None):
+            calls.append(days)
+            first = end - pd.Timedelta(days=days)
+            df = pd.DataFrame({"time": [first, end - pd.Timedelta(minutes=5)]})
+            return df, pair
 
-            self.assertEqual(count, 1)
-            self.assertTrue((Path(outdir) / "trade_01.png").exists())
-            self.assertFalse((Path(outdir) / "order_001.png").exists())
+        def fake_review(df, current_pair, rules):
+            count = 1 if len(calls) == 1 else 20
+            positions = pd.DataFrame({"fill_idx": range(count)})
+            return object(), pd.DataFrame(), positions
+
+        with patch.object(review, "load_mt5", side_effect=fake_loader), patch.object(
+            review, "scan_review_data", side_effect=fake_review
+        ):
+            result = review.load_mt5_review(
+                "XAUUSD", requested_days=180, rules=object(), target_positions=20, now=now
+            )
+
+        self.assertEqual(calls, [365, 730])
+        self.assertEqual(len(result["trades"]), 20)
+        self.assertEqual(result["days_requested"], 730)
+        self.assertEqual(result["history_stop_reason"], "target_reached")
+
+    def test_mt5_history_stops_when_the_broker_returns_no_older_bars(self):
+        now = datetime(2026, 12, 12)
+        pair = object()
+        calls = []
+        first = pd.Timestamp("2025-12-12")
+
+        def fake_loader(pair_name, days, end=None):
+            calls.append(days)
+            df = pd.DataFrame({"time": [first, pd.Timestamp(end)]})
+            return df, pair
+
+        def fake_review(df, current_pair, rules):
+            return object(), pd.DataFrame(), pd.DataFrame(columns=["fill_idx"])
+
+        with patch.object(review, "load_mt5", side_effect=fake_loader), patch.object(
+            review, "scan_review_data", side_effect=fake_review
+        ):
+            result = review.load_mt5_review(
+                "XAUUSD", requested_days=365, rules=object(), target_positions=20, now=now
+            )
+
+        self.assertEqual(calls, [365, 730])
+        self.assertEqual(result["history_stop_reason"], "broker_history_limit")
+        self.assertEqual(result["days_requested"], 365)
+
+
+class SilverBulletChartTests(unittest.TestCase):
+    def make_data(self, count):
+        candles = pd.DataFrame({"time": pd.date_range("2026-07-15", periods=count + 5, freq="5min")})
+        trades = pd.DataFrame([
+            {"fill_idx": i, "sweep_idx": i, "selected_idx": i, "direction": "bull"}
+            for i in range(count)
+        ])
+        return candles, trades
+
+    def test_default_chart_export_creates_twenty_distinct_chart_files_when_available(self):
+        candles, trades = self.make_data(25)
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            review, "plot_order", side_effect=lambda df, P, order, trade, number, outdir:
+                str(Path(outdir) / f"trade_{number:02d}.png")
+        ) as mocked_plot:
+            paths = review.save_trade_charts(candles, object(), trades, temp_dir)
+
+        self.assertEqual(len(paths), 20)
+        self.assertEqual(len(set(paths)), 20)
+        self.assertEqual(mocked_plot.call_count, 20)
+        self.assertTrue(paths[0].endswith("trade_01.png"))
+        self.assertTrue(paths[-1].endswith("trade_20.png"))
+
+    def test_chart_export_uses_every_available_trade_when_fewer_than_twenty_exist(self):
+        candles, trades = self.make_data(2)
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            review, "plot_order", side_effect=lambda df, P, order, trade, number, outdir:
+                str(Path(outdir) / f"trade_{number:02d}.png")
+        ) as mocked_plot:
+            paths = review.save_trade_charts(candles, object(), trades, temp_dir)
+
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(mocked_plot.call_count, 2)
 
 
 if __name__ == "__main__":

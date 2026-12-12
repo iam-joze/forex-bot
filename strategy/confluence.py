@@ -6,7 +6,11 @@ a take-profit ends the setup. D1 and H4 are not used.
 Swing detector per timeframe: see structure/swing_methods.py.
 scan(P, pair, rules=DEFAULT_RULES, log=[]) appends (time, message) notes explaining what the engine did
 (see trace_setup.py). Pip size comes from the pair, entry/stop/simulation rules from risk/rules.py.
+The 8 strategy guardrails (docs: risk-guardrails) are part of this file: see the GUARDRAILS section below.
 """
+
+from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -16,13 +20,117 @@ from structure.fvg import find_fvgs, validate_fvgs
 from structure.order_blocks import find_order_blocks
 from structure.fib_zones import provisional_fib, validate_pois
 from structure.utils import atr
-from risk.rules import DEFAULT_RULES, poi_entry, stop_loss, simulate
+from structure.swings import find_swings as guard_swings
+from risk.rules import DEFAULT_RULES, poi_entry, stop_loss
 
 DUR = {"H1": np.timedelta64(1, "h"), "M15": np.timedelta64(15, "m")}
 OTE = (0.62, 0.79)
-MOM_ATR = 1.5          # FVGs and OBs are skipped when the approach candles are this big (ATR units)
 ZONE_FAIL_KILLS = False  # True: an M15 close beyond the touched zone POI's far edge also ends the setup
 EXCLUDE_MITIGATED = True  # True: a POI that was touched before it became valid counts as mitigated, not traded
+
+
+# ================================================================ GUARDRAILS (docs: risk-guardrails)
+# Built into this strategy, on top of its own entry, stop and target logic. Each rule is switched off by
+# setting its field to None in the Guardrails passed to scan(guard=...). Thresholds are starting values.
+#
+# Before the fill (the order is rejected; the setup stays alive; the reason is one of PRE_FILL_REASONS):
+#     SL_WIDE        stop wider than max_sl_pips
+#     LOW_RR         reward to risk below min_rr (no take profit counts as below)
+#     PB_SWINGS      pullback_swings or more swings formed in the pullback (M15 MSS trigger -> fill)
+#     STACKED_FVG    a run of stack_fvgs or more FVGs on consecutive candles, each at least stack_fvg_pips, formed
+#                    against the trade in the pullback (a strong, impulsive move against the setup)
+#     FAST_APPROACH  either of the 2 candles before the fill is at least fast_atr x ATR tall
+# While the trade is open (exit at the close of the candle on which the rule fires; SL and TP win inside a candle):
+#     SWINGS   trade_swings swings formed after the entry candle before TP was hit
+#     LOWMOM   at candle progress_candle after entry, the best move in favour is below progress_atr x ATR
+#     QUIET    at candle quiet_candle after entry, the average candle range is below quiet_atr x ATR
+# Swings: structure.swings.find_swings(n=swing_n) on M15; a swing counts only from its confirmed_idx.
+# ATR: ATR(14) at the candle before the entry, frozen for the trade.
+PRE_FILL_REASONS = ("SL_WIDE", "LOW_RR", "PB_SWINGS", "STACKED_FVG", "FAST_APPROACH")
+EARLY_EXITS = ("SWINGS", "LOWMOM", "QUIET")
+
+
+@dataclass(frozen=True)
+class Guardrails:
+    max_sl_pips: Optional[float] = 40
+    min_rr: Optional[float] = 3.0
+    pullback_swings: Optional[int] = 2
+    stack_fvgs: Optional[int] = 2
+    stack_fvg_pips: float = 30
+    fast_atr: Optional[float] = 1.5
+    trade_swings: Optional[int] = 4
+    progress_candle: Optional[int] = 5
+    progress_atr: float = 1.0
+    quiet_candle: Optional[int] = 10
+    quiet_atr: float = 0.5
+    swing_n: int = 5
+
+
+DEFAULT_GUARDS = Guardrails()
+NO_GUARDS = Guardrails(None, None, None, None, 30, None, None, None, 1.0, None, 0.5)
+
+
+def count_swings(sw_idx, sw_conf, after_idx, known_by):
+    """Swings that formed after candle after_idx (extreme candle > after_idx) and are known by the close of
+    candle known_by (confirmed_idx <= known_by)."""
+    return int(((sw_idx > after_idx) & (sw_conf <= known_by)).sum())
+
+
+def count_stacked_fvgs(f_c2, f_c3, f_bull, f_size, bull, after_idx, i, min_size):
+    """Stacked FVGs: the longest run of FVGs on CONSECUTIVE candles (middle candles c2, c2+1, c2+2, ...) against
+    the trade (bear FVGs for a long, bull FVGs for a short), each of at least min_size (price units), formed in the
+    pullback: middle candle after candle after_idx, third candle closed before the fill candle i.
+    Returns the length of that run (0 when there is none)."""
+    m = (f_bull != bull) & (f_c2 > after_idx) & (f_c3 <= i - 1) & (f_size >= min_size)
+    c2 = np.unique(f_c2[m])
+    best = run = 0
+    for k in range(len(c2)):
+        run = run + 1 if k and c2[k] == c2[k - 1] + 1 else 1
+        best = max(best, run)
+    return best
+
+
+def pre_fill_reason(g, sl_pips, rr, pb_swings, stacked, approach_atr):
+    """First rule (in the order of the docs) that rejects the order, or None."""
+    if g.max_sl_pips is not None and sl_pips > g.max_sl_pips:
+        return "SL_WIDE"
+    if g.min_rr is not None and not (rr == rr and rr >= g.min_rr - 1e-9):
+        return "LOW_RR"
+    if g.pullback_swings is not None and pb_swings >= g.pullback_swings:
+        return "PB_SWINGS"
+    if g.stack_fvgs is not None and stacked >= g.stack_fvgs:
+        return "STACKED_FVG"
+    if g.fast_atr is not None and approach_atr >= g.fast_atr:
+        return "FAST_APPROACH"
+    return None
+
+
+def managed_exit(low, high, close, i, bull, entry, sl, tp, atr_in, sw_idx, sw_conf, g):
+    """
+    Plays a trade forward from the entry candle i. Returns (exit_idx, outcome, exit_price) with outcome
+    "SL" | "TP" | "SWINGS" | "LOWMOM" | "QUIET" | None (still open at the last candle, price NaN).
+    Same order as risk.rules.simulate inside a candle (stop first, TP only from the candle after entry),
+    then the in-trade rules at the candle's close. With every in-trade rule off it is simulate().
+    """
+    n = len(low)
+    for j in range(i, n):
+        if (low[j] <= sl) if bull else (high[j] >= sl):
+            return j, "SL", sl
+        if j > i and tp == tp and ((high[j] >= tp) if bull else (low[j] <= tp)):
+            return j, "TP", tp
+        k = j - i
+        if g.trade_swings is not None and count_swings(sw_idx, sw_conf, i, j) >= g.trade_swings:
+            return j, "SWINGS", close[j]
+        if g.progress_candle is not None and k == g.progress_candle:
+            best = high[i + 1:j + 1].max() - entry if bull else entry - low[i + 1:j + 1].min()
+            if best < g.progress_atr * atr_in:
+                return j, "LOWMOM", close[j]
+        if g.quiet_candle is not None and k == g.quiet_candle:
+            if (high[i + 1:j + 1] - low[i + 1:j + 1]).mean() < g.quiet_atr * atr_in:
+                return j, "QUIET", close[j]
+    return n - 1, None, np.nan
+# ================================================================ end of GUARDRAILS
+
 
 
 def prepare(df, tf, full=False, fvg_min_atr=0.3, min_leg_atr=2.0):
@@ -31,9 +139,10 @@ def prepare(df, tf, full=False, fvg_min_atr=0.3, min_leg_atr=2.0):
     df = df.reset_index(drop=True)
     sw = swings_for(df, tf)
     ev = find_structure(df, sw)
-    fv = validate_fvgs(find_fvgs(df, fvg_min_atr), ev, df)
+    raw_fv = find_fvgs(df, fvg_min_atr)
+    fv = validate_fvgs(raw_fv, ev, df)
     ob = find_order_blocks(df, ev, min_leg_atr=min_leg_atr)
-    P = dict(df=df, sw=sw, ev=ev, fv=fv, ob=ob)
+    P = dict(df=df, sw=sw, ev=ev, fv=fv, ob=ob, raw_fv=raw_fv)
     if full:
         P["fib"] = provisional_fib(df, ev, sw)
         P["poi"] = validate_pois(df, P["fib"], ob, fv)
@@ -135,14 +244,23 @@ def _active(g, k, bdir):
     return list(g[m].itertuples(index=False))
 
 
-def scan(P, pair, rules=DEFAULT_RULES, log=None):
+def scan(P, pair, rules=DEFAULT_RULES, log=None, guard=DEFAULT_GUARDS):
     """P = {'H1','M15': prepare(...)}; M15 must be prepared with full=True. Returns one row per trade.
     pair: PairConfig (its pip_size converts prices to pips). rules: risk.rules.ExecutionRules.
+    guard: Guardrails above (the 8 guardrail rules; a field set to None switches that rule off).
+    The pullback of a setup runs from its M15 MSS trigger candle to the fill.
+    A rejected order is dropped on its own; the setup stays alive. A trade closed by SWINGS / LOWMOM / QUIET
+    leaves the setup alive too (like a stop), and the next order may fill from the candle after the exit.
     log: optional list; (time, message) notes are appended to it."""
     pip = pair.pip_size
     df = P["M15"]["df"]
     tm, low, high, close = (df[c].to_numpy() for c in ("time", "low", "high", "close"))
     n, a = len(df), atr(df).to_numpy()
+    gs = guard_swings(df, guard.swing_n)
+    gs_idx, gs_conf = gs["idx"].to_numpy(int), gs["confirmed_idx"].to_numpy(int)
+    rf = P["M15"]["raw_fv"]
+    rf_c2, rf_c3 = rf["c2"].to_numpy(int), rf["c3"].to_numpy(int)
+    rf_bull, rf_size = (rf["direction"] == "bull").to_numpy(), rf["size"].to_numpy(float)
     d1 = P["H1"]["df"]
     t1 = d1["time"].to_numpy()
     k1 = np.searchsorted(close_times(d1, "H1"), tm, side="right") - 1
@@ -158,8 +276,8 @@ def scan(P, pair, rules=DEFAULT_RULES, log=None):
     g1 = {int(k): g for k, g in pois_on_fib(P["H1"], fib, t1, np.arange(len(d1))).groupby("leg")}
 
     st = dict(legs_followed=0, arms=0, trigger=0, bos_leg=0, opp_mss=0, high_broken=0,
-              start_broken=0, zone_failed=0, momentum_skip=0, poi_over_max=0,
-              poi_already_mitigated=0, trades=0)
+              start_broken=0, zone_failed=0, poi_over_max=0, poi_already_mitigated=0,
+              **{"skip_" + w.lower(): 0 for w in PRE_FILL_REASONS}, trades=0)
 
     # M15 POIs: entry price and the candle on which it is reached (half-way for POIs taller than 40 pips)
     pm = P["M15"]["poi"]
@@ -272,19 +390,27 @@ def scan(P, pair, rules=DEFAULT_RULES, log=None):
             for r, entry, far, mode in sorted(touch.get((cur, i), []), key=lambda t: -t[1] if b > 0 else t[1]):
                 if i == busy and not ((entry > last_sl) if b < 0 else (entry < last_sl)):
                     continue            # same candle as the stop: only POIs price had to pass the stop to reach
-                if mom >= MOM_ATR:                                             # high-momentum approach: no FVGs/OBs
-                    st["momentum_skip"] += 1
-                    note(i, f"{r.kind} entry {entry:.2f} skipped: approach {mom:.2f} ATR >= {MOM_ATR}")
-                    continue
                 sl, dist = stop_loss(entry, far, b > 0, pip, rules)             # covers the whole POI
                 tp = leg_tp(i, b > 0, entry, cur)
-                x, out = simulate(low, high, i, b > 0, sl, tp)
+                tp_pips = abs(tp - entry) / pip if tp == tp else np.nan
+                rr = tp_pips / (dist / pip)
+                pb_sw = count_swings(gs_idx, gs_conf, trig, i - 1)              # swings formed in the pullback
+                stk = count_stacked_fvgs(rf_c2, rf_c3, rf_bull, rf_size, b > 0, trig, i,
+                                         guard.stack_fvg_pips * pip)
+                why = pre_fill_reason(guard, dist / pip, rr, pb_sw, stk, mom)
+                if why:
+                    st["skip_" + why.lower()] += 1
+                    note(i, f"{r.kind} entry {entry:.2f} skipped: {why} (SL {dist / pip:.0f} pips, RR {rr:.2f}, "
+                            f"pullback swings {pb_sw}, stacked FVGs {stk}, approach {mom:.2f} ATR)")
+                    continue
+                x, out, px = managed_exit(low, high, close, i, b > 0, entry, sl, tp, a[i - 1], gs_idx, gs_conf, guard)
                 seq += 1
                 st["trades"] += 1
                 note(i, f"TRADE {bdir} {r.kind} entry {entry:.2f} SL {sl:.2f} TP {tp:.2f} -> {out}")
-                tp_pips = abs(tp - entry) / pip if tp == tp else np.nan
                 sig.append(dict(time=tm[i], idx=i, direction=bdir, entry=entry, sl=sl, tp=tp,
-                                sl_pips=dist / pip, tp_pips=tp_pips, rr=tp_pips / (dist / pip),
+                                sl_pips=dist / pip, tp_pips=tp_pips, rr=rr,
+                                pb_swings=pb_sw, stacked_fvgs=stk, atr=a[i - 1], exit_price=px,
+                                r=((px - entry) if b > 0 else (entry - px)) / dist,
                                 kind=r.kind, entry_mode=mode, ote=r.ote, m15_leg=cur, seq=seq,
                                 zone_kind=armed["kind"], zone_idx=armed["idx"], fib_leg=lg["id"],
                                 fib_start=lg["start"], fib_end=lg["end"], fib_mid=lg["mid"],
@@ -294,7 +420,7 @@ def scan(P, pair, rules=DEFAULT_RULES, log=None):
                                 zone_top=armed["top"], approach_rng_atr=mom,
                                 touch_rng_atr=(high[i] - low[i]) / a[i - 1] if a[i - 1] == a[i - 1] else np.nan,
                                 exit_idx=x, outcome=out))
-                busy, last_sl = (x if out else n), sl
+                busy, last_sl = (n if out is None else x + 1 if out in EARLY_EXITS else x), sl
                 if out == "TP":                                                 # setup complete
                     dead.add(lg["id"])
                     armed = trig = cur = lg = None

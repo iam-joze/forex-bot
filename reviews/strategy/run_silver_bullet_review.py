@@ -4,12 +4,11 @@ Examples (from the repository root):
     py -m reviews.strategy.run_silver_bullet_review --pair XAUUSD --days 180
     py -m reviews.strategy.run_silver_bullet_review --csv candles_m5.csv --pip 0.0001
 
-The runner prints the order funnel and filled-trade statistics, simulates exits
-for review only, checks for lookahead bias, and saves sampled filled-trade charts
-under logs/silver_bullet/.
+The runner prints the order funnel, simulates filled positions for review only,
+checks that earlier signals do not change when the dataset is truncated, and
+saves one chart per selected order under logs/silver_bullet/.
 """
 import argparse
-import glob
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -26,7 +25,6 @@ DEFAULT_PAIR = "XAUUSD"
 DEFAULT_OUT = "logs/silver_bullet"
 CHART_BEFORE = 35
 CHART_AFTER = 18
-MAX_CHARTS = 12
 
 
 def load_mt5(pair_name, days):
@@ -120,82 +118,60 @@ def _sweep_level_lines(order, start, end):
     return lines
 
 
-def plot_trade(df, P, trade, number, outdir, pair_label):
-    """Plot one filled trade, following the other strategy review scripts."""
+def plot_order(df, P, order, trade, number, outdir):
     n = len(df)
-    anchor = int(trade.sweep_idx)
-    exit_idx = int(trade.exit_idx)
-    is_closed = pd.notna(trade.outcome)
+    anchor = int(order.sweep_idx)
+    end_anchor = int(trade.exit_idx) if trade is not None else (
+        int(order.fill_idx) if pd.notna(order.fill_idx) else int(order.selected_idx)
+    )
     start = max(0, anchor - CHART_BEFORE)
-    end = min(n, max(exit_idx + CHART_AFTER, int(trade.fill_idx) + 8))
+    end = min(n, max(end_anchor + CHART_AFTER, int(order.selected_idx) + 8))
     end = max(end, min(n, anchor + 8))
 
-    bull = trade.direction == "bull"
+    bull = order.direction == "bull"
     color = "#089981" if bull else "#f23645"
-    highlights = [
-        {
-            "x0": anchor, "x1": anchor + 1,
-            "bottom": float(df["low"].iat[anchor]),
-            "top": float(df["high"].iat[anchor]),
-            "color": color, "alpha": 0.22, "lw": 1.5, "label": "liquidity sweep",
-        },
-        {
-            "x0": int(trade.fvg_c1), "x1": max(int(trade.fill_idx) + 1, int(trade.fvg_c3) + 1),
-            "bottom": float(trade.fvg_bottom), "top": float(trade.fvg_top),
-            "color": "#2e7d32" if bull else "#c62828", "alpha": 0.20, "lw": 1.5,
-            "label": f"selected FVG #{int(trade.fvg_rank)}",
-        },
-    ]
-    lines = _sweep_level_lines(trade, start, end)
+    highlights = [{
+        "x0": anchor, "x1": anchor + 1,
+        "bottom": float(df["low"].iat[anchor]),
+        "top": float(df["high"].iat[anchor]),
+        "color": color, "alpha": 0.18, "lw": 1.5, "label": "liquidity sweep",
+    }]
+    lines = _sweep_level_lines(order, start, end)
     lines.extend([
-        {"x0": int(trade.fill_idx), "x1": end - 1,
-         "y0": float(trade.entry), "y1": float(trade.entry), "color": "#455a64", "lw": 1.2},
-        {"x0": int(trade.fill_idx), "x1": end - 1,
-         "y0": float(trade.sl), "y1": float(trade.sl), "color": "#c62828", "ls": "--", "lw": 1.0},
-        {"x0": int(trade.fill_idx), "x1": end - 1,
-         "y0": float(trade.tp), "y1": float(trade.tp), "color": "#00695c", "ls": "--", "lw": 1.0},
+        {"x0": int(order.selected_idx), "x1": end - 1,
+         "y0": float(order.entry), "y1": float(order.entry), "color": "#455a64", "lw": 1.2},
+        {"x0": int(order.selected_idx), "x1": end - 1,
+         "y0": float(order.sl), "y1": float(order.sl), "color": "#c62828", "ls": "--", "lw": 1.0},
+        {"x0": int(order.selected_idx), "x1": end - 1,
+         "y0": float(order.tp), "y1": float(order.tp), "color": "#00695c", "ls": "--", "lw": 1.0},
     ])
     vlines = [
-        (int(trade.sweep_idx), "sweep", "#6a1b9a"),
-        (int(trade.mss_idx), "MSS", "#1565c0"),
-        (int(trade.fvg_c3), "FVG known", "#ef6c00"),
-        (int(trade.selected_idx), "order selected", "#455a64"),
-        (int(trade.fill_idx), "filled", "#1976d2"),
+        (int(order.sweep_idx), "sweep", "#6a1b9a"),
+        (int(order.mss_idx), "MSS", "#1565c0"),
+        (int(order.fvg_c3), "FVG known", "#ef6c00"),
+        (int(order.selected_idx), "order selected", "#455a64"),
     ]
-    positions = [{
-        "x0": int(trade.fill_idx), "x1": max(int(trade.fill_idx) + 1, exit_idx + 1),
-        "entry": float(trade.entry), "sl": float(trade.sl), "tp": float(trade.tp),
-        "sl_pips": float(trade.sl_pips), "tp_pips": float(trade.tp_pips),
-        "outcome": trade.outcome if is_closed else None,
-    }]
-    vlines.append((exit_idx, str(trade.outcome) if is_closed else "open at data end", "#424242"))
+    positions = []
+    if trade is not None:
+        positions.append({
+            "x0": int(order.fill_idx), "x1": max(int(order.fill_idx) + 1, int(trade.exit_idx) + 1),
+            "entry": float(order.entry), "sl": float(order.sl), "tp": float(order.tp),
+            "sl_pips": float(order.sl_pips), "tp_pips": float(order.tp_pips),
+            "outcome": trade.outcome,
+        })
+        vlines.append((int(order.fill_idx), "filled", "#1976d2"))
+        vlines.append((int(trade.exit_idx), str(trade.outcome or "open"), "#424242"))
+    else:
+        vlines.append((int(order.selected_idx), str(order.order_status), "#ef6c00"))
 
-    direction = "LONG" if bull else "SHORT"
-    outcome = str(trade.outcome) if is_closed else "OPEN"
-    title = (f"{pair_label} M5 Silver Bullet #{number}: {direction} | {trade.window} | "
-             f"RR {trade.rr:.1f} | {outcome} ({pd.Timestamp(trade.time):%Y-%m-%d %H:%M})")
-    path = os.path.join(outdir, f"trade_{number:02d}.png")
+    title = (f"{order.window} {order.direction} | sweep -> MSS -> ranked FVG #{int(order.fvg_rank)} "
+             f"| RR {order.rr:.2f} | {order.order_status}")
+    path = os.path.join(outdir, f"order_{number:03d}.png")
     plot_structure(
         df, P["sw"], P["events"], P["plot_fvg"], start, end, path, title,
         highlights=highlights, positions=positions, vlines=vlines, lines=lines,
     )
     return path
-
-
-def make_charts(df, P, trades, pair_label, outdir, max_charts=MAX_CHARTS):
-    """Save evenly spaced charts of actual filled trades, not unfilled orders."""
-    os.makedirs(outdir, exist_ok=True)
-    for old in glob.glob(os.path.join(outdir, "trade_*.png")):
-        os.remove(old)
-    if trades.empty or max_charts <= 0:
-        return 0
-
-    selected = np.unique(np.linspace(0, len(trades) - 1, min(max_charts, len(trades))).astype(int))
-    for number, row_idx in enumerate(selected, 1):
-        trade = trades.iloc[int(row_idx)]
-        path = plot_trade(df, P, trade, number, outdir, pair_label)
-        print("   chart:", path)
-    return len(selected)
 
 
 def no_lookahead_check(df, pair, rules, full_orders, cuts=5):
@@ -220,7 +196,6 @@ def no_lookahead_check(df, pair, rules, full_orders, cuts=5):
 
 
 def print_summary(orders, trades):
-    stats = orders.attrs.get("stats", {})
     print("\nSilver Bullet order funnel")
     for key, label in (
         ("sweeps", "liquidity sweeps inside Silver Bullet windows"),
@@ -233,52 +208,29 @@ def print_summary(orders, trades):
         ("expired", "unfilled orders expired at window end"),
         ("unresolved_at_data_end", "orders unresolved because the data ended early"),
     ):
-        print(f"  {label:55} {stats.get(key, 0)}")
+        print(f"  {label:55} {orders.attrs['stats'].get(key, 0)}")
 
-    if not orders.empty:
-        print("\nOrder status:", orders["order_status"].value_counts(dropna=False).to_dict())
-        order_columns = ["time", "window", "direction", "sweep_sources", "fvg_pips", "fvg_entry_mode",
-                         "fvg_rank", "fvg_score", "entry", "sl", "tp", "rr", "order_status"]
-        available_orders = [column for column in order_columns if column in orders.columns]
-        print("\nSelected orders (one row per setup):")
-        print(orders[available_orders].head(30).to_string(
-            index=False, float_format=lambda value: f"{value:.5f}"))
-
-    long_count = int((trades["direction"] == "bull").sum()) if "direction" in trades else 0
-    short_count = int((trades["direction"] == "bear").sum()) if "direction" in trades else 0
-    outcomes = trades["outcome"].value_counts(dropna=False).to_dict() if "outcome" in trades else {}
-    print("\nTrades (only orders that were actually filled)")
-    print(f"  trades: {len(trades)}  (long {long_count}, short {short_count}) | outcomes {outcomes}")
-    if trades.empty:
-        print("  no filled trades")
+    if orders.empty:
+        print("\nNo qualifying Silver Bullet orders.")
         return
+    print("\nOrder status:", orders["order_status"].value_counts(dropna=False).to_dict())
+    print("\nSelected orders (one row per setup):")
+    print(orders[["time", "window", "direction", "sweep_sources", "fvg_pips", "fvg_entry_mode",
+                  "fvg_rank", "fvg_score", "entry", "sl", "tp", "rr", "order_status"]]
+          .head(30).to_string(index=False, float_format=lambda v: f"{v:.5f}"))
 
+    if trades.empty:
+        print("\nNo orders filled; no trade outcomes to simulate.")
+        return
     closed = trades[trades["outcome"].notna()]
     wins = int((closed["outcome"] == "TP").sum())
-    realized = closed["realized_r"].dropna().to_numpy(float)
+    losses = int((closed["outcome"] == "SL").sum())
+    r_values = closed["realized_r"].dropna().to_numpy(float)
+    print(f"\nFilled orders: {len(trades)} | outcomes: {trades['outcome'].value_counts(dropna=False).to_dict()}")
     if len(closed):
-        print(f"  closed {len(closed)} | win rate {wins / len(closed):.1%} | "
-              f"expectancy {realized.mean():+.2f} R per closed trade | net {realized.sum():+.1f} R")
-    open_count = int(trades["outcome"].isna().sum())
-    if open_count:
-        print(f"  still open at data end: {open_count}")
-
-    print(f"  median RR {trades['rr'].median():.2f} | median stop {trades['sl_pips'].median():.1f} pips | "
-          f"median target {trades['tp_pips'].median():.1f} pips | median FVG {trades['fvg_pips'].median():.1f} pips")
-    for direction, group in trades.groupby("direction"):
-        direction_closed = group[group["outcome"].notna()]
-        if len(direction_closed):
-            r_values = direction_closed["realized_r"].dropna().to_numpy(float)
-            label = "long" if direction == "bull" else "short"
-            print(f"  {label:5} {len(group):4} trades | win rate "
-                  f"{(direction_closed['outcome'] == 'TP').mean():.1%} | "
-                  f"mean {r_values.mean():+.2f} R")
-
-    columns = ["time", "window", "direction", "sweep_sources", "entry", "sl", "tp", "rr",
-               "fvg_rank", "outcome", "realized_r"]
-    available = [column for column in columns if column in trades.columns]
-    print("\nTrade table:")
-    print(trades[available].head(20).to_string(index=False, float_format=lambda value: f"{value:.5f}"))
+        print(f"Closed: {len(closed)} | win rate: {wins / len(closed):.1%} | net R: {r_values.sum():+.2f} "
+              f"| expectancy: {r_values.mean():+.2f} R")
+    print(f"Median RR: {trades['rr'].median():.2f} | median stop: {trades['sl_pips'].median():.1f} pips")
 
 
 def main():
@@ -288,7 +240,7 @@ def main():
     parser.add_argument("--csv", help="offline M5 CSV with time, open, high, low, close columns")
     parser.add_argument("--pip", type=float, help="pip size for --csv input")
     parser.add_argument("--outdir", default=DEFAULT_OUT, help="chart output directory")
-    parser.add_argument("--charts", type=int, default=MAX_CHARTS, help="maximum number of trade charts")
+    parser.add_argument("--charts", type=int, default=30, help="maximum number of order charts")
     parser.add_argument("--min-rr", type=float, default=3.0)
     parser.add_argument("--stop-buffer-pips", type=float, default=2.0)
     parser.add_argument("--equal-tolerance-pips", type=float, default=2.0)
@@ -310,28 +262,25 @@ def main():
     orders = sb.scan(P, pair, rules)
     trades = simulate_filled_orders(P["df"], orders)
 
-    pair_label = args.pair if not args.csv else os.path.basename(args.csv)
-    if len(P["df"]):
-        first_time = pd.Timestamp(P["df"]["time"].iat[0])
-        last_time = pd.Timestamp(P["df"]["time"].iat[-1])
-        days = (last_time - first_time).total_seconds() / 86400
-        period = f"{first_time:%Y-%m-%d} to {last_time:%Y-%m-%d} ({days:.0f} days)"
-    else:
-        period = "no candle data"
-    print(f"\nSilver Bullet review: {pair_label} M5, {len(P['df'])} candles, {period}, pip size {pair.pip_size}")
+    print(f"\nPair: {args.pair if not args.csv else 'CSV'} | timeframe: M5 | candles: {len(P['df'])} | pip: {pair.pip_size}")
     print("Windows: London 03:00-04:00, NY AM 10:00-11:00, NY PM 14:00-15:00 (America/New_York)")
     print("Rules:", rules)
     print_summary(orders, trades)
 
     P["plot_fvg"] = add_fvg_mitigation_state(P["df"], P["fvg"])
-    charts = make_charts(P["df"], P, trades, pair_label, args.outdir, args.charts)
-    print(f"\n{charts} trade charts saved to {args.outdir}/ (trade_01.png ...)")
-    if not trades.empty:
-        os.makedirs(args.outdir, exist_ok=True)
-        output_path = os.path.join(args.outdir, "trades.csv")
-        trades.to_csv(output_path, index=False)
-        print(f"trade table saved to {output_path}")
+    os.makedirs(args.outdir, exist_ok=True)
+    charts = 0
+    if not orders.empty:
+        by_sweep = {(int(row.sweep_idx), row.direction, row.window): row
+                    for row in trades.itertuples(index=False)}
+        sample = orders.head(max(0, args.charts))
+        for number, order in enumerate(sample.itertuples(index=False), 1):
+            trade = by_sweep.get((int(order.sweep_idx), order.direction, order.window))
+            path = plot_order(P["df"], P, order, trade, number, args.outdir)
+            charts += 1
+            print("Chart:", path)
 
+    print(f"\nSaved {charts} order charts to {args.outdir}")
     for label, ok in no_lookahead_check(P["df"], pair, rules, orders):
         print(f"{'PASS' if ok else 'FAIL'}  {label}")
 
