@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from strategy.silver_bullet_fvg import entry_price, rank_candidates
-from structure.choch_mss import find_structure
+from structure.bos_mss import find_structure
 from structure.fvg import find_fvgs
 from structure.swings import find_swings
 from structure.utils import atr
