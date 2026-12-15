@@ -30,9 +30,9 @@ def _positions(g, n):
 
 
 def plot_entry_set(P, g, outdir, tag):
-    """g = trades of one M15 leg. Draws H1 (fib + zone POI touched) and M15 (MSS + positions)."""
+    """g = trades of one M5 leg. Draws H1 (fib + zone POI touched) and M5 (MSS + positions)."""
     r0 = g.iloc[0]
-    d1, dm = P["H1"]["df"], P["M15"]["df"]
+    d1, dm = P["H1"]["df"], P["M5"]["df"]
     t1, tm = d1["time"].to_numpy(), dm["time"].to_numpy()
     label = f"H1 {r0.zone_kind} zone"
     paths = []
@@ -40,7 +40,7 @@ def plot_entry_set(P, g, outdir, tag):
     # --- H1: fib of the locked leg and the zone POI that was touched
     s, e = _window(min(int(r0.fib_start_idx), _zone_x0(r0)) - 15, int(r0.armed_k1) + 40, len(d1))
     path = f"{outdir}/{tag}_H1.png"
-    plot_structure(d1, P["H1"]["sw"], P["H1"]["ev"], P["H1"]["fv"], s, e, path,
+    plot_structure(d1, P["H1"]["marks"], P["H1"]["ev"], P["H1"]["fv"], s, e, path,
                    f"H1 {r0.direction} | fib of the current leg | zone: {label}",
                    obs=P["H1"]["ob"], fibs=_fib(r0, lambda i: i, int(r0.armed_k1) + 3),
                    highlights=[dict(x0=_zone_x0(r0), x1=int(r0.armed_k1) + 1, bottom=r0.zone_bottom,
@@ -48,15 +48,15 @@ def plot_entry_set(P, g, outdir, tag):
                    vlines=[(int(r0.armed_k1), "zone touched", "#1976d2")])
     paths.append(path)
 
-    # --- M15: MSS, zone, entries as positions
+    # --- M5: MSS, zone, entries as positions
     to_m = lambda i: int(np.searchsorted(tm, t1[i]))
     last = int(g.idx.max())
     hi_end = max(last + 40, min(int(g.exit_idx.max()) + 10, last + 150))
     s, e = _window(min(int(r0.armed_idx), int(r0.trig)) - 25, hi_end, len(dm))
-    path = f"{outdir}/{tag}_M15.png"
-    plot_structure(dm, P["M15"]["sw"], P["M15"]["ev"], P["M15"]["fv"], s, e, path,
-                   f"M15 {r0.direction} | {len(g)} trade(s) | zone: {label}",
-                   obs=P["M15"]["ob"], fibs=_fib(r0, to_m, int(r0.armed_idx) + 3),
+    path = f"{outdir}/{tag}_M5.png"
+    plot_structure(dm, P["M5"]["marks"], P["M5"]["ev"], P["M5"]["fv"], s, e, path,
+                   f"M5 {r0.direction} | {len(g)} trade(s) | zone: {label}",
+                   obs=P["M5"]["ob"], fibs=_fib(r0, to_m, int(r0.armed_idx) + 3),
                    highlights=[dict(x0=int(np.searchsorted(tm, t1[_zone_x0(r0)])), x1=int(r0.armed_idx) + 1,
                                     bottom=r0.zone_bottom, top=r0.zone_top, color="#ef6c00", label=label)],
                    positions=_positions(g, len(dm)),

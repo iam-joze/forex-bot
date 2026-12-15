@@ -17,10 +17,11 @@ timeframe_roles:
 
 # edit this list to your real pairs
 pairs:
-  EURUSD: { volatility_class: low,  pip_size: 0.0001 }
-  USDJPY: { volatility_class: low,  pip_size: 0.01 }
-  GBPUSD: { volatility_class: low, pip_size: 0.0001 }
-  XAUUSD: { volatility_class: high, pip_size: 0.1 }
-  USDCAD: { volatility_class: low, pip_size: 0.0001 }
-  USDCHF: { volatility_class: low, pip_size: 0.0001 }
-  AUDUSD: { volatility_class: low, pip_size: 0.0001 }
+  EURUSD: { volatility_class: low,  pip_size: 0.0001 } #2
+  USDJPY: { volatility_class: low,  pip_size: 0.01 } #5
+  GBPUSD: { volatility_class: low, pip_size: 0.0001 } #6
+  XAUUSD: { volatility_class: high, pip_size: 0.1 } #1
+  BTCUSD: { volatility_class: high, pip_size: 0.1 } #3
+  USDCAD: { volatility_class: low, pip_size: 0.0001 } #7
+  USDCHF: { volatility_class: low, pip_size: 0.0001 } #8
+  AUDUSD: { volatility_class: low, pip_size: 0.0001 } #4
