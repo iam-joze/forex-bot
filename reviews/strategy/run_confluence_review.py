@@ -1,14 +1,14 @@
 """
-Review of strategy/confluence.py on XAUUSD (H1 -> M15) with the guardrails built into strategy/confluence.py:
+Review of strategy/confluence.py on XAUUSD (H1 -> M5) with the guardrails built into strategy/confluence.py:
 trade table, funnel, outcome statistics, self-checks, no-lookahead test, and charts for EVERY trade.
 
 Run from the project root:
     py -m reviews.strategy.run_confluence_review
-Offline, on an M15 candle CSV (columns time, open, high, low, close; H1 is built from it):
+Offline, on an M5 candle CSV (columns time, open, high, low, close; H1 is built from it):
     py -m reviews.strategy.run_confluence_review --csv candles.csv --pip 0.1
 
 Charts go to logs/confluence/ (old *.png there are deleted first): two files per trade, <tag>_H1.png (fib of the
-H1 leg and the zone that was touched) and <tag>_M15.png (MSS, zone, the position, and for a trade closed by a
+H1 leg and the zone that was touched) and <tag>_M5.png (MSS, zone, the position, and for a trade closed by a
 guardrail a vertical line at its exit). The tag holds the trade number, direction, outcome and time.
 At least 20 trades are always charted: if the guardrails leave fewer, orders they rejected are charted to make up
 the number (tag "skipped_<RULE>", showing what the rule cut). Also written: logs/confluence/trades.csv.
@@ -29,12 +29,11 @@ import pandas as pd
 
 from strategy.confluence import (DEFAULT_GUARDS, NO_GUARDS, EARLY_EXITS, PRE_FILL_REASONS,
                                  prepare, scan, close_times)
-from structure.swing_methods import SWING_METHOD
 from structure.utils import atr
 from tools.plot_signal import plot_entry_set
 
-PAIR = "XAUUSD"
-DAYS = {"H1": 730, "M15": 365}
+PAIR = "BTCUSD"
+DAYS = {"H1": 730, "M5": 300}
 KEY = ["time", "direction", "entry", "sl", "tp", "kind", "seq"]
 GUARD = DEFAULT_GUARDS
 MIN_TRADES = 20         # the review warns when fewer trades than this exist to chart
@@ -46,12 +45,12 @@ FVG_MIN_ATR = 0.3
 
 # ---------------------------------------------------------------- data
 def build(raw):
-    return {tf: prepare(df, tf, full=(tf == "M15")) for tf, df in raw.items()}
+    return {tf: prepare(df, tf, full=(tf == "M5")) for tf, df in raw.items()}
 
 
 def cut(raw, i_end):
-    t = raw["M15"]["time"].to_numpy()[i_end]
-    return {"M15": raw["M15"].iloc[:i_end + 1], "H1": raw["H1"][close_times(raw["H1"], "H1") <= t]}
+    t = raw["M5"]["time"].to_numpy()[i_end]
+    return {"M5": raw["M5"].iloc[:i_end + 1], "H1": raw["H1"][close_times(raw["H1"], "H1") <= t]}
 
 
 def load_mt5():
@@ -77,7 +76,7 @@ def load_csv(path, pip):
         m["volume"] = 0
     h = (m.set_index("time").resample("1h")
          .agg(dict(open="first", high="max", low="min", close="last", volume="sum")).dropna().reset_index())
-    return {"H1": h.reset_index(drop=True), "M15": m.reset_index(drop=True)}, types.SimpleNamespace(pip_size=pip)
+    return {"H1": h.reset_index(drop=True), "M5": m.reset_index(drop=True)}, types.SimpleNamespace(pip_size=pip)
 
 
 # ---------------------------------------------------------------- reference re-writes for the guardrail checks
@@ -165,7 +164,7 @@ def verdict(name, bad, extra=""):
 
 def guardrail_checks(P, s, pair, raw_trades):
     """raw_trades = the scan with every guardrail except the approach rule off; used to prove rejected orders do not trade."""
-    df = P["M15"]["df"]
+    df = P["M5"]["df"]
     g, pip = GUARD, pair.pip_size
     a = atr(df).to_numpy()
     sw, fv = ref_swings(df, g.swing_n), ref_fvgs(df, FVG_MIN_ATR)
@@ -221,14 +220,14 @@ def guardrail_checks(P, s, pair, raw_trades):
 # ---------------------------------------------------------------- main
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--csv", help="M15 candle CSV instead of MT5")
+    ap.add_argument("--csv", help="M5 candle CSV instead of MT5")
     ap.add_argument("--pip", type=float, default=0.1, help="pip size for --csv")
     args = ap.parse_args()
     raw, pair = load_csv(args.csv, args.pip) if args.csv else load_mt5()
 
     P = build(raw)
     s = scan(P, pair, guard=GUARD)
-    print("\nswing methods:", SWING_METHOD)
+    print("\nswings: structure/swing.py, newest swing provisional (H1 and M5)")
     print("guardrails:", {k: v for k, v in dataclasses.asdict(GUARD).items()})
     print("funnel:", s.attrs["stats"])
     if s.empty:
@@ -236,7 +235,7 @@ if __name__ == "__main__":
     print(f"trades: {len(s)}  (bull {int((s.direction == 'bull').sum())}, bear {int((s.direction == 'bear').sum())})"
           f" | outcomes {s.outcome.value_counts(dropna=False).to_dict()} | median RR {s.rr.median():.2f}")
     print("POI kind:", s.kind.value_counts().to_dict(), "| entry mode:", s.entry_mode.value_counts().to_dict(),
-          "| attempt # in M15 leg:", s.seq.value_counts().sort_index().to_dict())
+          "| attempt # in M5 leg:", s.seq.value_counts().sort_index().to_dict())
 
     done = s[s.outcome.notna()]
     if len(done):
@@ -248,8 +247,8 @@ if __name__ == "__main__":
 
     # self-check: did any trade come after a close beyond the fib start (counted from the leg's end swing)
     # or beyond the touched zone's far edge (counted from the zone touch)?
-    cl = P["M15"]["df"]["close"].to_numpy()
-    tm = P["M15"]["df"]["time"].to_numpy()
+    cl = P["M5"]["df"]["close"].to_numpy()
+    tm = P["M5"]["df"]["time"].to_numpy()
     t1 = P["H1"]["df"]["time"].to_numpy()
     bad_start = bad_zone = 0
     for r in s.itertuples():
@@ -274,7 +273,7 @@ if __name__ == "__main__":
     print(s[["time", "direction", "entry", "sl", "tp", "sl_pips", "tp_pips", "rr", "kind", "entry_mode", "seq",
              "outcome", "r", "pb_swings", "stacked_fvgs"]].head(20).to_string(float_format=lambda v: f"{v:.2f}"))
 
-    # charts: every trade (H1 + M15 each)
+    # charts: every trade (H1 + M5 each)
     os.makedirs(OUTDIR, exist_ok=True)
     for old in glob.glob(f"{OUTDIR}/*.png"):
         os.remove(old)
@@ -294,10 +293,10 @@ if __name__ == "__main__":
         need = MIN_TRADES - len(charts)
         take = (np.unique(np.linspace(0, len(extra) - 1, need).round().astype(int)) if len(extra) > need
                 else np.arange(len(extra)))
-        sw, fv, a = ref_swings(P["M15"]["df"], GUARD.swing_n), ref_fvgs(P["M15"]["df"], FVG_MIN_ATR), atr(P["M15"]["df"]).to_numpy()
+        sw, fv, a = ref_swings(P["M5"]["df"], GUARD.swing_n), ref_fvgs(P["M5"]["df"], FVG_MIN_ATR), atr(P["M5"]["df"]).to_numpy()
         for k, q in enumerate(take):
             r = extra.iloc[q]
-            why, _, _ = reasons(P["M15"]["df"], r, sw, fv, GUARD, pair.pip_size, a)
+            why, _, _ = reasons(P["M5"]["df"], r, sw, fv, GUARD, pair.pip_size, a)
             out = r.outcome if isinstance(r.outcome, str) else "open"
             charts.append((f"{PAIR}_X{k + 1:02d}_{r.direction}_skipped_{(why or ['NONE'])[0]}_{out}_{pd.Timestamp(r.time):%Y%m%d_%H%M}",
                            extra.iloc[[q]].reset_index(drop=True)))
@@ -311,7 +310,7 @@ if __name__ == "__main__":
     print(f"\n{len(charts)} setups charted ({len(pick)} trades), {2 * len(charts)} files in {OUTDIR}/")
 
     for frac in CUTS:
-        i_end = int(len(raw["M15"]) * frac)
+        i_end = int(len(raw["M5"]) * frac)
         c = scan(build(cut(raw, i_end)), pair, guard=GUARD)
         f = s[s.idx <= i_end].reset_index(drop=True)[KEY]
         ok = f.equals(c[KEY].reset_index(drop=True)) if len(c) else len(f) == 0

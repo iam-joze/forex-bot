@@ -1,5 +1,5 @@
 """
-confluence.py - H1 swing-leg fib -> H1 zone POI -> M15 MSS -> M15 POI entry -> position.
+confluence.py - H1 swing-leg fib -> H1 zone POI -> M5 MSS -> M5 POI entry -> position.
 Causal: an H1 candle counts only once closed (close time = next candle's open).
 One position at a time: the next POI is taken only after the previous trade hit its stop;
 a take-profit ends the setup. D1 and H4 are not used.
@@ -14,7 +14,7 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
-from structure.swing_methods import swings_for
+from structure.swing import find_swings
 from structure.choch_mss import find_structure
 from structure.fvg import find_fvgs, validate_fvgs
 from structure.order_blocks import find_order_blocks
@@ -23,9 +23,9 @@ from structure.utils import atr
 from structure.swings import find_swings as guard_swings
 from risk.rules import DEFAULT_RULES, poi_entry, stop_loss
 
-DUR = {"H1": np.timedelta64(1, "h"), "M15": np.timedelta64(15, "m")}
+DUR = {"H1": np.timedelta64(1, "h"), "M5": np.timedelta64(15, "m")}
 OTE = (0.62, 0.79)
-ZONE_FAIL_KILLS = False  # True: an M15 close beyond the touched zone POI's far edge also ends the setup
+ZONE_FAIL_KILLS = False  # True: an M5 close beyond the touched zone POI's far edge also ends the setup
 EXCLUDE_MITIGATED = True  # True: a POI that was touched before it became valid counts as mitigated, not traded
 
 
@@ -36,7 +36,7 @@ EXCLUDE_MITIGATED = True  # True: a POI that was touched before it became valid 
 # Before the fill (the order is rejected; the setup stays alive; the reason is one of PRE_FILL_REASONS):
 #     SL_WIDE        stop wider than max_sl_pips
 #     LOW_RR         reward to risk below min_rr (no take profit counts as below)
-#     PB_SWINGS      pullback_swings or more swings formed in the pullback (M15 MSS trigger -> fill)
+#     PB_SWINGS      pullback_swings or more swings formed in the pullback (M5 MSS trigger -> fill)
 #     STACKED_FVG    a run of stack_fvgs or more FVGs on consecutive candles, each at least stack_fvg_pips, formed
 #                    against the trade in the pullback (a strong, impulsive move against the setup)
 #     FAST_APPROACH  either of the 2 candles before the fill is at least fast_atr x ATR tall
@@ -44,7 +44,7 @@ EXCLUDE_MITIGATED = True  # True: a POI that was touched before it became valid 
 #     SWINGS   trade_swings swings formed after the entry candle before TP was hit
 #     LOWMOM   at candle progress_candle after entry, the best move in favour is below progress_atr x ATR
 #     QUIET    at candle quiet_candle after entry, the average candle range is below quiet_atr x ATR
-# Swings: structure.swings.find_swings(n=swing_n) on M15; a swing counts only from its confirmed_idx.
+# Swings: structure.swings.find_swings(n=swing_n) on M5; a swing counts only from its confirmed_idx.
 # ATR: ATR(14) at the candle before the entry, frozen for the trade.
 PRE_FILL_REASONS = ("SL_WIDE", "LOW_RR", "PB_SWINGS", "STACKED_FVG", "FAST_APPROACH")
 EARLY_EXITS = ("SWINGS", "LOWMOM", "QUIET")
@@ -135,14 +135,17 @@ def managed_exit(low, high, close, i, bull, entry, sl, tp, atr_in, sw_idx, sw_co
 
 def prepare(df, tf, full=False, fvg_min_atr=0.3, min_leg_atr=2.0):
     """Swings (method per timeframe), BOS/MSS events, FVGs, OBs.
-    full=True (M15 only) also builds the BOS/MSS-leg fib and POI validity."""
+    full=True (M5 only) also builds the BOS/MSS-leg fib and POI validity."""
     df = df.reset_index(drop=True)
-    sw = swings_for(df, tf)
+    sw = find_swings(df, history=True)
+    marks = find_swings(df)                                       # the swings as marked
+    settled = marks.dropna(subset=["final_idx"]).copy()
+    settled["confirmed_idx"] = settled["final_idx"].astype(int)   # usable only once it can't move
     ev = find_structure(df, sw)
     raw_fv = find_fvgs(df, fvg_min_atr)
     fv = validate_fvgs(raw_fv, ev, df)
     ob = find_order_blocks(df, ev, min_leg_atr=min_leg_atr)
-    P = dict(df=df, sw=sw, ev=ev, fv=fv, ob=ob, raw_fv=raw_fv)
+    P = dict(df=df, sw=sw, ev=ev, fv=fv, ob=ob, raw_fv=raw_fv, marks=marks)
     if full:
         P["fib"] = provisional_fib(df, ev, sw)
         P["poi"] = validate_pois(df, P["fib"], ob, fv)
@@ -164,27 +167,35 @@ def swing_leg_fib(df, sw, tol_atr=0.3, ote=OTE):
     """
     n = len(df)
     a = atr(df).to_numpy()
-    s = sw.sort_values("idx").reset_index(drop=True)
+    s = sw.sort_values("idx", kind="stable").reset_index(drop=True)
     sidx = s["idx"].to_numpy(int)
     px = s["price"].to_numpy(float)
     hi = (s["kind"] == "high").to_numpy()
     conf = s["confirmed_idx"].to_numpy(int)
     dirn = np.full(n, None, dtype=object)
     cols = {c: np.full(n, np.nan) for c in ("start", "end", "start_idx", "end_idx", "leg_id")}
-    for j in range(1, len(s)):
-        e = j
+    legs = []                                   # rows of the alternating swings as known at this point
+    for j in range(len(s)):
+        if legs and hi[legs[-1]] == hi[j]:
+            legs[-1] = j                        # the newest swing moved
+        else:
+            legs.append(j)
+        if len(legs) < 2:
+            continue
+        e = len(legs) - 1
         tol = tol_atr * a[conf[j]]
-        while e - 3 >= 0 and abs(px[e] - px[e - 2]) <= tol:
+        while e - 3 >= 0 and abs(px[legs[e]] - px[legs[e - 2]]) <= tol:
             e -= 2
         t0 = conf[j]
         t1 = (conf[j + 1] - 1) if j + 1 < len(s) else n - 1
         if t1 < t0:
             continue
+        first, last = legs[e - 1], legs[e]
         sl = slice(t0, t1 + 1)
-        dirn[sl] = "bull" if hi[j] else "bear"
-        cols["start"][sl], cols["end"][sl] = px[e - 1], px[e]
-        cols["start_idx"][sl], cols["end_idx"][sl] = sidx[e - 1], sidx[e]
-        cols["leg_id"][sl] = sidx[e - 1] * 1_000_000 + sidx[e]
+        dirn[sl] = "bull" if hi[last] else "bear"
+        cols["start"][sl], cols["end"][sl] = px[first], px[last]
+        cols["start_idx"][sl], cols["end_idx"][sl] = sidx[first], sidx[last]
+        cols["leg_id"][sl] = sidx[first] * 1_000_000 + sidx[last]
     start, end = cols["start"], cols["end"]
 
     def price(r):
@@ -245,20 +256,20 @@ def _active(g, k, bdir):
 
 
 def scan(P, pair, rules=DEFAULT_RULES, log=None, guard=DEFAULT_GUARDS):
-    """P = {'H1','M15': prepare(...)}; M15 must be prepared with full=True. Returns one row per trade.
+    """P = {'H1','M5': prepare(...)}; M5 must be prepared with full=True. Returns one row per trade.
     pair: PairConfig (its pip_size converts prices to pips). rules: risk.rules.ExecutionRules.
     guard: Guardrails above (the 8 guardrail rules; a field set to None switches that rule off).
-    The pullback of a setup runs from its M15 MSS trigger candle to the fill.
+    The pullback of a setup runs from its M5 MSS trigger candle to the fill.
     A rejected order is dropped on its own; the setup stays alive. A trade closed by SWINGS / LOWMOM / QUIET
     leaves the setup alive too (like a stop), and the next order may fill from the candle after the exit.
     log: optional list; (time, message) notes are appended to it."""
     pip = pair.pip_size
-    df = P["M15"]["df"]
+    df = P["M5"]["df"]
     tm, low, high, close = (df[c].to_numpy() for c in ("time", "low", "high", "close"))
     n, a = len(df), atr(df).to_numpy()
     gs = guard_swings(df, guard.swing_n)
     gs_idx, gs_conf = gs["idx"].to_numpy(int), gs["confirmed_idx"].to_numpy(int)
-    rf = P["M15"]["raw_fv"]
+    rf = P["M5"]["raw_fv"]
     rf_c2, rf_c3 = rf["c2"].to_numpy(int), rf["c3"].to_numpy(int)
     rf_bull, rf_size = (rf["direction"] == "bull").to_numpy(), rf["size"].to_numpy(float)
     d1 = P["H1"]["df"]
@@ -279,8 +290,8 @@ def scan(P, pair, rules=DEFAULT_RULES, log=None, guard=DEFAULT_GUARDS):
               start_broken=0, zone_failed=0, poi_over_max=0, poi_already_mitigated=0,
               **{"skip_" + w.lower(): 0 for w in PRE_FILL_REASONS}, trades=0)
 
-    # M15 POIs: entry price and the candle on which it is reached (half-way for POIs taller than 40 pips)
-    pm = P["M15"]["poi"]
+    # M5 POIs: entry price and the candle on which it is reached (half-way for POIs taller than 40 pips)
+    pm = P["M5"]["poi"]
     touch = {}
     for r in pm[pm.status == "touched"].itertuples(index=False):
         tag = f"{r.kind} {r.direction} {r.bottom:.2f}-{r.top:.2f}"
@@ -303,12 +314,12 @@ def scan(P, pair, rules=DEFAULT_RULES, log=None, guard=DEFAULT_GUARDS):
             j0 += int(hit[0])
         touch.setdefault((int(r.event_idx), j0), []).append((r, entry, far, mode))
 
-    ev = P["M15"]["ev"]
+    ev = P["M5"]["ev"]
     e_idx, e_dir, e_typ = ev["idx"].to_numpy(), ev["direction"].to_numpy(), ev["type"].to_numpy()
     orig = dict(zip(ev["idx"].astype(int), ev["origin_idx"].astype(int)))
 
     def leg_tp(i, bull, entry, leg):
-        """Take profit = extreme of the M15 leg since its origin, up to the previous candle
+        """Take profit = extreme of the M5 leg since its origin, up to the previous candle
         (the recent swing high/low, confirmed or not). Must lie beyond the entry."""
         o = orig[leg]
         if i - o < 1:
@@ -343,18 +354,18 @@ def scan(P, pair, rules=DEFAULT_RULES, log=None, guard=DEFAULT_GUARDS):
                     st["legs_followed"] += 1
                     note(i, f"follow {cand['dir']} H1 leg {cand['start']:.2f} -> {cand['end']:.2f}")
 
-        while ep < len(e_idx) and e_idx[ep] < i:                               # M15 events already closed
+        while ep < len(e_idx) and e_idx[ep] < i:                               # M5 events already closed
             if armed is not None:
                 if trig is None:
                     if e_typ[ep] == "MSS" and e_dir[ep] == lg["dir"] and e_idx[ep] > armed["i"]:
                         trig = cur = int(e_idx[ep]); seq = 0; st["trigger"] += 1
-                        note(i, f"M15 MSS trigger (broke on candle {int(e_idx[ep])})")
+                        note(i, f"M5 MSS trigger (broke on candle {int(e_idx[ep])})")
                 elif e_dir[ep] == lg["dir"]:                                   # BOS in bias direction: new leg
                     cur = int(e_idx[ep]); st["bos_leg"] += 1
-                    note(i, "new M15 BOS leg in the setup direction")
+                    note(i, "new M5 BOS leg in the setup direction")
                 else:                                                          # MSS the other way: reset zone
                     armed, trig, cur, min_i = None, None, None, i; st["opp_mss"] += 1
-                    note(i, "zone reset: M15 MSS against the setup")
+                    note(i, "zone reset: M5 MSS against the setup")
             ep += 1
 
         if lg is None:
@@ -371,7 +382,7 @@ def scan(P, pair, rules=DEFAULT_RULES, log=None, guard=DEFAULT_GUARDS):
         if beyond_end or beyond_start or zone_failed:
             why = "high" if beyond_end else "start" if beyond_start else "zone far edge"
             st["high_broken" if beyond_end else "start_broken" if beyond_start else "zone_failed"] += 1
-            note(i, f"{bdir} leg dead ({'armed' if armed else 'not armed'}): M15 close {close[j]:.2f} beyond its {why}")
+            note(i, f"{bdir} leg dead ({'armed' if armed else 'not armed'}): M5 close {close[j]:.2f} beyond its {why}")
             dead.add(lg["id"])
             armed = trig = cur = lg = None
             continue
@@ -411,7 +422,7 @@ def scan(P, pair, rules=DEFAULT_RULES, log=None, guard=DEFAULT_GUARDS):
                                 sl_pips=dist / pip, tp_pips=tp_pips, rr=rr,
                                 pb_swings=pb_sw, stacked_fvgs=stk, atr=a[i - 1], exit_price=px,
                                 r=((px - entry) if b > 0 else (entry - px)) / dist,
-                                kind=r.kind, entry_mode=mode, ote=r.ote, m15_leg=cur, seq=seq,
+                                kind=r.kind, entry_mode=mode, ote=r.ote, M5_leg=cur, seq=seq,
                                 zone_kind=armed["kind"], zone_idx=armed["idx"], fib_leg=lg["id"],
                                 fib_start=lg["start"], fib_end=lg["end"], fib_mid=lg["mid"],
                                 fib_lo=lg["lo"], fib_hi=lg["hi"], fib_start_idx=lg["s_idx"],

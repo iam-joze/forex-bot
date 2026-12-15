@@ -35,7 +35,7 @@ if __name__ == "__main__":
     log = []
     scan(P, pair, log=log)
     log.sort(key=lambda x: x[0])
-    print(f"\nM15 ATR median: {atr(P['M15']['df']).median() / pair.pip_size:.0f} pips "
+    print(f"\nM5 ATR median: {atr(P['M5']['df']).median() / pair.pip_size:.0f} pips "
           f"(POIs over {DEFAULT_RULES.max_poi_pips} pips are not traded)")
     for t in targets:
         t0 = pd.Timestamp(t)
