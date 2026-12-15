@@ -30,7 +30,7 @@ def plot_structure(df, swings, events, fvgs, start, end, path, title="", obs=Non
     for e in events.itertuples(index=False):
         if start <= e.idx < end or start <= e.broken_idx < end:
             x0 = max(e.broken_idx, start)
-            col = "#1565c0" if e.type == "BOS" else "#6a1b9a"
+            col = {"BOS": "#1565c0", "SWEEP": "#ef6c00"}.get(e.type, "#6a1b9a")
             ax.plot([x0, e.idx], [e.level, e.level], color=col, lw=1.2, ls="--", zorder=4)
             ax.text(e.idx, e.level, e.type, color=col, fontsize=8, va="bottom", zorder=5,
                     clip_on=True)
