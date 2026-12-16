@@ -57,11 +57,11 @@ def chart(H, M, s, r, name):
 
     # H1: the expansion, its fib and the POI bands
     entry_h = h_at(r.time)
-    start = max(0, int(e.origin_idx) - 40)
+    start = max(0, int(setup["lo_idx"]) - 40)
     end = min(len(h1), max(entry_h + 30, start + 120))
     plot_structure(h1, H["marks"], H["ev"], None, start, end, f"{OUTDIR}/{name}_H1.png", title + " | H1",
                    highlights=bands(entry_h + 10),
-                   lines=fib(int(e.origin_idx), setup["top_idx"], entry_h + 10),
+                   lines=fib(int(setup["lo_idx"]), setup["top_idx"], entry_h + 10),
                    vlines=[(entry_h, "entry", "#1976d2")])
 
     # M5: MSS, entry FVG and the position

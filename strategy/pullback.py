@@ -1,66 +1,42 @@
 """
 pullback.py - H1 BOS/MSS expansion fib -> H1 POI in discount -> M5 MSS -> M5 FVG entry.
 Written as the buy scenario. Sells run the same code on mirrored (negated) prices.
-Causal: swings count only once settled (final_idx); an H1 candle counts only once closed.
+Structure comes from the structure folder: myswings, bos_mss.find_structure, fib_zones.provisional_fib.
+Causal: an H1 candle counts only once closed.
 """
 import numpy as np
 import pandas as pd
 
 from risk.rules import simulate, stop_loss
+from structure.bos_mss import find_structure
+from structure.fib_zones import provisional_fib
 from structure.fvg import find_fvgs
 from structure.order_blocks import find_order_blocks
-from structure.swing import find_swings
-from structure.utils import atr
+from structure.myswings import find_swings, alternate
 
 MIN_SL_PIPS = 10
 MAX_SL_PIPS = 30
 RR = 3.0
 MID_ENTRY_PIPS = 30          # an M5 FVG taller than this is entered at its midpoint
 FVG_MIN_ATR = 0.3            # H1 POIs only; every M5 FVG counts
+SWING_N = 4          # fractal width of myswings, both timeframes
 H1_DUR = np.timedelta64(1, "h")
 M5_DUR = np.timedelta64(5, "m")
-EVENT_COLS = ["idx", "time", "direction", "type", "broken_idx", "level", "origin_idx", "leg_atr"]
 
 
-def find_breaks(df, marks):
-    """BOS / MSS: a candle CLOSE beyond a marked swing, using a swing only once it can no longer move."""
-    settled = marks.dropna(subset=["final_idx"])
-    known = {}
-    for s in settled.itertuples(index=False):
-        known.setdefault(int(s.final_idx), []).append(s)
-
-    high, low, close = (df[c].to_numpy() for c in ("high", "low", "close"))
-    times, a = df["time"].to_numpy(), atr(df).to_numpy()
-    last_high = last_low = trend = None
-    rows = []
-    for i in range(len(df)):
-        for s in known.get(i, []):
-            if s.kind == "high":
-                last_high = (int(s.idx), float(s.price))
-            else:
-                last_low = (int(s.idx), float(s.price))
-
-        if last_high and close[i] > last_high[1]:
-            k, level = last_high
-            origin = k + int(np.argmin(low[k:i + 1]))            # the low that started the expansion
-            leg = (close[i] - low[origin]) / a[i] if a[i] > 0 else np.nan
-            rows.append((i, times[i], "bull", "MSS" if trend == "bear" else "BOS", k, level, origin, leg))
-            trend, last_high = "bull", None
-        elif last_low and close[i] < last_low[1]:
-            k, level = last_low
-            origin = k + int(np.argmax(high[k:i + 1]))
-            leg = (high[origin] - close[i]) / a[i] if a[i] > 0 else np.nan
-            rows.append((i, times[i], "bear", "MSS" if trend == "bull" else "BOS", k, level, origin, leg))
-            trend, last_low = "bear", None
-    return pd.DataFrame(rows, columns=EVENT_COLS)
+def _marks(df):
+    """myswings fractals, alternated. final_idx = close at which the NEXT swing is known (NA for the newest)."""
+    sw = alternate(find_swings(df, SWING_N)).sort_values("idx").reset_index(drop=True)
+    sw["final_idx"] = sw["confirmed_idx"].shift(-1).astype("Int64")
+    return sw
 
 
 def prepare(df):
     df = df.reset_index(drop=True)
-    marks = find_swings(df)
-    ev = find_breaks(df, marks)
-    return dict(df=df, marks=marks, ev=ev, fvg=find_fvgs(df, FVG_MIN_ATR),
-                ob=find_order_blocks(df, ev))
+    marks = _marks(df)
+    ev = find_structure(df, marks)
+    return dict(df=df, marks=marks, ev=ev, fib=provisional_fib(df, ev, marks),
+                fvg=find_fvgs(df, FVG_MIN_ATR), ob=find_order_blocks(df, ev))
 
 
 def _mirror(low, high, sign):
@@ -94,18 +70,21 @@ def _pois(fz, oz, origin, k, mid, lows):
     return out
 
 
-def _entry_fvg(fz, mss, j, lows, price, pip):
-    """Entry FVG of the M5 move (swing origin -> swing end): below or straddling its 0.5.
-    If several qualify, the one price reaches first."""
-    origin, mid, m = mss["origin"], (lows[mss["origin"]] + mss["high"]) / 2, mss["idx"]
+def _entry_fvg(fz, fib, m, j, lows, price, pip, qual):
+    """Entry FVG from the move that caused the M5 MSS (fib: previous swing -> current extreme, its 0.5 moves
+    with price). Most of the FVG must sit below the 0.5 (its middle below it); once it has, it stays qualified
+    (qual). If several qualify, the one price reaches first."""
+    mid = fib["mid"]
     best = None
-    for i in range(np.searchsorted(fz["c1"], origin - 1), len(fz["c1"])):   # c2 may be the origin candle
+    for i in range(np.searchsorted(fz["c1"], fib["sidx"] - 1), len(fz["c1"])):   # c2 may be the swing candle
         c1, c3 = fz["c1"][i], fz["c3"][i]
-        if c3 > j or c1 + 1 > mss["end"]:
+        if c3 > j or c1 + 1 > fib["eidx"]:
             break
         bot, top = fz["bottom"][i], fz["top"][i]
         entry = (top + bot) / 2 if (top - bot) > MID_ENTRY_PIPS * pip + 1e-9 else top
-        if bot >= mid or entry >= price:
+        if (bot + top) / 2 < mid:
+            qual.add(int(c1))
+        if int(c1) not in qual or entry >= price:
             continue
         if c3 < m and lows[c3 + 1:m + 1].min() <= bot:
             continue                                        # fully covered before the MSS: mitigated
@@ -146,7 +125,13 @@ def scan(H, M, pair):
     sw_idx = marks["idx"].to_numpy()[sw_at.notna().to_numpy()]
     sw_at = sw_at.dropna().to_numpy(int)
     h_sw = H["marks"].dropna(subset=["final_idx"])
-    st = dict(expansions=0, no_retrace=0, no_poi=0, poi_touched=0, poi_broken=0,
+    hf = H["fib"]
+    hf_s, hf_e, hf_si, hf_ei = (hf[c].to_numpy(float) for c in ("start", "end", "start_idx", "end_idx"))
+    mf = M["fib"]
+    mf_dir = mf["dir"].to_numpy(object)
+    mf_leg = mf["leg_event_idx"].to_numpy(float)
+    mf_si, mf_ei, mf_mid = (mf[c].to_numpy(float) for c in ("start_idx", "end_idx", "mid"))
+    st = dict(expansions=0, no_fib=0, no_retrace=0, no_poi=0, poi_touched=0, poi_broken=0,
               beyond_fib=0, mss=0, no_m5_fvg=0,
               expired=0, trades=0)
     trades, setups, busy = [], {}, -1
@@ -159,9 +144,12 @@ def scan(H, M, pair):
         h_lo, h_hi = _mirror(h_low, h_high, sign)
         (h_fvg, h_ob), m_fvg = zones[sign]
         e_idx, origin = int(e.idx), int(e.origin_idx)
-        fib_lo = h_lo[origin]
-        top = h_hi[origin:e_idx + 1].max()
-        top_idx = origin + int(np.argmax(h_hi[origin:e_idx + 1]))
+        vt = int(events[q + 1].idx) - 1 if q + 1 < len(events) else len(h1) - 1
+        if not (np.isfinite(hf_s[e_idx]) and np.isfinite(hf_e[e_idx])):
+            st["no_fib"] += 1
+            continue
+        fib_lo, top = sign * hf_s[e_idx], sign * hf_e[e_idx]       # structure fib of this BOS/MSS leg
+        lo_idx, top_idx = int(hf_si[e_idx]), int(hf_ei[e_idx])
         start = int(np.searchsorted(tm, h_close_at[e_idx]))
         stop = int(np.searchsorted(tm, h_close_at[int(events[q + 1].idx)])) if q + 1 < len(events) else n
 
@@ -171,6 +159,12 @@ def scan(H, M, pair):
 
         locked, fixed, pois, active, mss, order = False, False, [], None, None, None
         for j in range(start, stop):
+            if not locked and not fixed:                           # the fib follows the leg until it locks
+                kk = min(int(k_closed[j]), vt)
+                if np.isfinite(hf_s[kk]) and np.isfinite(hf_e[kk]):
+                    fib_lo, lo_idx = sign * hf_s[kk], int(hf_si[kk])
+                    if sign * hf_e[kk] > top:
+                        top, top_idx = sign * hf_e[kk], int(hf_ei[kk])
             if not locked and not fixed and sw is not None and k_closed[j] >= sw.final_idx:
                 if top > sign * sw.price + 1e-9:                   # already past that swing, no retrace
                     st["no_retrace"] += 1
@@ -215,7 +209,7 @@ def scan(H, M, pair):
                         fvg_top=max(sign * order["bottom"], sign * order["top"]),
                         mss_idx=order["mss_idx"]))
                     setups[q] = dict(event=e, fib_lo=sign * fib_lo, fib_hi=sign * top, top_idx=top_idx,
-                                     pois=bands)
+                                     lo_idx=lo_idx, pois=bands)
                     busy = n if out is None else x
                     pois.remove(active)                            # one attempt per POI
                     active, mss = None, None
@@ -240,7 +234,7 @@ def scan(H, M, pair):
                 c = h_close[k_closed[j]] * sign
                 if c < fib_lo:
                     break
-                broken = [p for p in pois if c < p["bottom"]] if len(bands) > 1 else []   # lone POI survives
+                broken = [p for p in pois if c < p["bottom"]]      # a close below a POI discards it, even the only one
                 if broken:
                     st["poi_broken"] += len(broken)
                     pois = [p for p in pois if c >= p["bottom"]]
@@ -253,19 +247,18 @@ def scan(H, M, pair):
                 continue
 
             if mss is None:                                        # first MSS after the touch
-                found = m_ev.get((j, e.direction))
-                if found is not None and j >= active["touch"]:
-                    peak = found + int(np.argmax(hi_[found:j + 1]))
-                    mss = dict(origin=found, idx=j, end=peak, high=hi_[peak], has_fvg=False)
+                if (j, e.direction) in m_ev and j >= active["touch"]:
+                    mss = dict(idx=j, has_fvg=False, fib=None, qual=set())
                     st["mss"] += 1
-            elif hi_[j] > mss["high"]:                             # the move is still running
-                mss["end"], mss["high"] = j, hi_[j]
 
             order = None
             if mss:
-                order = _entry_fvg(m_fvg, mss, j, lo_, cl_[j], pip)
-                if order:
-                    order["mss_idx"], mss["has_fvg"] = mss["idx"], True
+                if mf_dir[j] == e.direction and mf_leg[j] == mss["idx"]:   # fib of the MSS leg; frozen once the next M5 BOS/MSS replaces it
+                    mss["fib"] = dict(sidx=int(mf_si[j]), eidx=int(mf_ei[j]), mid=sign * mf_mid[j])
+                if mss["fib"]:
+                    order = _entry_fvg(m_fvg, mss["fib"], mss["idx"], j, lo_, cl_[j], pip, mss["qual"])
+                    if order:
+                        order["mss_idx"], mss["has_fvg"] = mss["idx"], True
                 swings = np.searchsorted(sw_at, j, side="right") - np.searchsorted(sw_idx, mss["idx"])
                 if swings >= 2:                                    # two swings and no entry: drop this H1 POI
                     st["expired" if mss["has_fvg"] else "no_m5_fvg"] += 1
