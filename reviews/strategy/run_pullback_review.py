@@ -17,7 +17,8 @@ from strategy.pullback import prepare, scan
 from tools.plot import plot_structure
 
 PAIR = "EURUSD"
-DAYS = {"H1": 400, "M5": 300}
+HTF, LTF = "H4", "M15"
+DAYS = {HTF: 700, LTF: 600}
 MAX_CHARTS = 30                  # trades charted, spread evenly over the history
 OUTDIR = "logs/pullback"
 
@@ -81,7 +82,7 @@ def chart(H, M, s, r, name):
 
 def main():
     raw, pair = load()
-    H, M = prepare(raw["H1"]), prepare(raw["M5"])
+    H, M = prepare(raw[HTF]), prepare(raw[LTF])
     s = scan(H, M, pair)
     print("funnel:", s.attrs["stats"])
     if s.empty:
