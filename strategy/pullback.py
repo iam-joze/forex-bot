@@ -18,10 +18,11 @@ MIN_SL_PIPS = 10
 MAX_SL_PIPS = 30
 RR = 3.0
 MID_ENTRY_PIPS = 30          # an M5 FVG taller than this is entered at its midpoint
+ALLOW_OVERLAP = True         # a new trade may fill while an earlier one is still open
 FVG_MIN_ATR = 0.3            # H1 POIs only; every M5 FVG counts
 SWING_N = 4          # fractal width of myswings, both timeframes
-HTF_DUR = np.timedelta64(4, "h")
-LTF_DUR = np.timedelta64(15, "m")
+HTF_DUR = np.timedelta64(1, "h")
+LTF_DUR = np.timedelta64(5, "m")
 
 
 def _marks(df):
@@ -151,7 +152,7 @@ def scan(H, M, pair):
         fib_lo, top = sign * hf_s[e_idx], sign * hf_e[e_idx]       # structure fib of this BOS/MSS leg
         lo_idx, top_idx = int(hf_si[e_idx]), int(hf_ei[e_idx])
         start = int(np.searchsorted(tm, h_close_at[e_idx]))
-        stop = int(np.searchsorted(tm, h_close_at[int(events[q + 1].idx)])) if q + 1 < len(events) else n
+        stop = n                     # runs until it ends itself; a later BOS/MSS starts its own setup alongside
 
         # the swing that ends the breaking move: the fib may not reach past it
         end_sw = h_sw[(h_sw.kind == ("high" if sign > 0 else "low")) & (h_sw.idx >= e_idx)]
@@ -189,7 +190,7 @@ def scan(H, M, pair):
 
             # fill the order placed at the previous close
             if order and lo_[j] <= order["entry"]:
-                if j > busy:
+                if j > busy or ALLOW_OVERLAP:
                     entry, dist = order["entry"], order["dist"]
                     target = entry + RR * dist
                     sl, tp = sign * (entry - dist), sign * target
@@ -269,6 +270,8 @@ def scan(H, M, pair):
                 st["no_retrace"] += 1
 
     out = pd.DataFrame(trades)
+    if trades:
+        out = out.sort_values("idx", kind="stable").reset_index(drop=True)   # setups now overlap in time
     out.attrs["stats"] = st
     out.attrs["setups"] = setups
     return out

@@ -16,9 +16,9 @@ from data.loader import fetch_tf
 from strategy.pullback import prepare, scan
 from tools.plot import plot_structure
 
-PAIR = "EURUSD"
-HTF, LTF = "H4", "M15"
-DAYS = {HTF: 700, LTF: 600}
+PAIR = "AUDUSD"
+HTF, LTF = "H1", "M5"
+DAYS = {HTF: 400, LTF: 300}
 MAX_CHARTS = 30                  # trades charted, spread evenly over the history
 OUTDIR = "logs/pullback"
 
