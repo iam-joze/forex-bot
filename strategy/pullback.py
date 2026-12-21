@@ -16,13 +16,13 @@ from structure.myswings import find_swings, alternate
 
 MIN_SL_PIPS = 10
 MAX_SL_PIPS = 30
-RR = 3.0
+RR = 5.0
 MID_ENTRY_PIPS = 30          # an M5 FVG taller than this is entered at its midpoint
 ALLOW_OVERLAP = True         # a new trade may fill while an earlier one is still open
 FVG_MIN_ATR = 0.3            # H1 POIs only; every M5 FVG counts
 SWING_N = 4          # fractal width of myswings, both timeframes
-HTF_DUR = np.timedelta64(1, "h")
-LTF_DUR = np.timedelta64(5, "m")
+#HTF_DUR = np.timedelta64(4, "h")
+#LTF_DUR = np.timedelta64(15, "m")
 
 
 def _marks(df):
@@ -107,8 +107,10 @@ def scan(H, M, pair):
     pip = pair.pip_size
     h1, m5 = H["df"], M["df"]
     th, tm = h1["time"].to_numpy(), m5["time"].to_numpy()
-    h_close_at = th + HTF_DUR
-    k_closed = np.searchsorted(h_close_at, tm + LTF_DUR, side="right") - 1   # last H1 closed at end of M5 candle j
+    htf_dur = h1["time"].diff().median().to_timedelta64()    # candle lengths come from the data, so any pair of timeframes works
+    ltf_dur = m5["time"].diff().median().to_timedelta64()
+    h_close_at = th + htf_dur
+    k_closed = np.searchsorted(h_close_at, tm + ltf_dur, side="right") - 1
     low, high, close = (m5[c].to_numpy(float) for c in ("low", "high", "close"))
     h_low, h_high, h_close = (h1[c].to_numpy(float) for c in ("low", "high", "close"))
     n = len(m5)
