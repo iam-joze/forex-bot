@@ -29,7 +29,7 @@ class MT5Broker(Broker):
         df = pd.DataFrame(rates)
         df["time"] = pd.to_datetime(df["time"], unit="s")
         df = df.rename(columns={"tick_volume": "volume"})
-        return df[["time", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
+        return df[["time", "open", "high", "low", "close", "volume", "spread"]].reset_index(drop=True)
 
     def get_candles_range(self, symbol, timeframe, start: datetime, end: datetime):
         self.prepare_symbol(symbol)

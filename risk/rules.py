@@ -44,7 +44,11 @@ def stop_loss(entry, far, bull, pip, rules=DEFAULT_RULES):
     return (entry - dist if bull else entry + dist), dist
 
 
-def simulate(low, high, i, bull, sl, tp):
+def simulate(low, high, i, bull, sl, tp, spread=0.0):
+    n = len(low)
+    spread = np.broadcast_to(spread, n)
+    if not bull:                       # a sell closes at the ask
+        low, high = low + spread, high + spread
     """
     Plays a trade forward from the entry candle i. Returns (exit_idx, "SL" | "TP" | None).
     Stop is checked first (so it wins when both are hit in one candle); a take-profit only counts
