@@ -90,6 +90,9 @@ def report(label, s):
 
 def main():
     raw, pair = load()
+    for tf in ("M5", "M15"):
+        print(f"{tf} spread (pips):")
+        print((raw[tf]["spread"] / 10).describe())   # 10 points = 1 pip on 5-digit EURUSD
     os.makedirs(OUTDIR, exist_ok=True)
     all_trades = []
     for htf, ltf in TF_PAIRS:

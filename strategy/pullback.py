@@ -16,7 +16,7 @@ from structure.myswings import find_swings, alternate
 
 MIN_SL_PIPS = 10
 MAX_SL_PIPS = 30
-RR = 5.0
+RR = 3.0
 MID_ENTRY_PIPS = 30          # an M5 FVG taller than this is entered at its midpoint
 ALLOW_OVERLAP = True         # a new trade may fill while an earlier one is still open
 FVG_MIN_ATR = 0.3            # H1 POIs only; every M5 FVG counts
@@ -71,7 +71,7 @@ def _pois(fz, oz, origin, k, mid, lows):
     return out
 
 
-def _entry_fvg(fz, fib, m, j, lows, price, pip, qual):
+def _entry_fvg(fz, fib, m, j, lows, price, pip, qual, cost):
     """Entry FVG from the move that caused the M5 MSS (fib: previous swing -> current extreme, its 0.5 moves
     with price). Most of the FVG must sit below the 0.5 (its middle below it); once it has, it stays qualified
     (qual). If several qualify, the one price reaches first."""
@@ -90,7 +90,7 @@ def _entry_fvg(fz, fib, m, j, lows, price, pip, qual):
         if c3 < m and lows[c3 + 1:m + 1].min() <= bot:
             continue                                        # fully covered before the MSS: mitigated
         since = max(c3, m) + 1
-        if since <= j and lows[since:j + 1].min() <= entry:
+        if since <= j and (lows[since:j + 1] + cost[since:j + 1]).min() <= entry:
             continue                                        # already tapped after the MSS
         _, dist = stop_loss(entry, bot, True, pip)          # multiple of 5 pips covering the FVG
         dist = max(dist, MIN_SL_PIPS * pip)
@@ -114,6 +114,7 @@ def scan(H, M, pair):
     low, high, close = (m5[c].to_numpy(float) for c in ("low", "high", "close"))
     h_low, h_high, h_close = (h1[c].to_numpy(float) for c in ("low", "high", "close"))
     n = len(m5)
+    spread = m5["spread"].to_numpy(float) * pip / 10         # points -> price
 
     m_fvgs = find_fvgs(m5, 0.0)
     zones = {s: (_zones(H["fvg"], H["ob"], s), _zones(m_fvgs, M["ob"], s)[0]) for s in (1, -1)}
@@ -144,6 +145,7 @@ def scan(H, M, pair):
         st["expansions"] += 1
         sign = 1 if e.direction == "bull" else -1
         lo_, hi_, cl_ = mirrored[sign]
+        cost = spread if sign > 0 else np.zeros(n)            # only buy entries fill at the ask
         h_lo, h_hi = _mirror(h_low, h_high, sign)
         (h_fvg, h_ob), m_fvg = zones[sign]
         e_idx, origin = int(e.idx), int(e.origin_idx)
@@ -191,12 +193,12 @@ def scan(H, M, pair):
                     top_idx = max(int(np.searchsorted(th, tm[j], side="right")) - 1, 0)
 
             # fill the order placed at the previous close
-            if order and lo_[j] <= order["entry"]:
+            if order and lo_[j] + cost[j] <= order["entry"]:
                 if j > busy or ALLOW_OVERLAP:
                     entry, dist = order["entry"], order["dist"]
                     target = entry + RR * dist
                     sl, tp = sign * (entry - dist), sign * target
-                    x, out = simulate(low, high, j, sign > 0, sl, tp)
+                    x, out = simulate(low, high, j, sign > 0, sl, tp, spread)
                     exit_price = sl if out == "SL" else tp if out == "TP" else np.nan
                     st["trades"] += 1
                     trades.append(dict(
@@ -259,7 +261,7 @@ def scan(H, M, pair):
                 if mf_dir[j] == e.direction and mf_leg[j] == mss["idx"]:   # fib of the MSS leg; frozen once the next M5 BOS/MSS replaces it
                     mss["fib"] = dict(sidx=int(mf_si[j]), eidx=int(mf_ei[j]), mid=sign * mf_mid[j])
                 if mss["fib"]:
-                    order = _entry_fvg(m_fvg, mss["fib"], mss["idx"], j, lo_, cl_[j], pip, mss["qual"])
+                    order = _entry_fvg(m_fvg, mss["fib"], mss["idx"], j, lo_, cl_[j], pip, mss["qual"], cost)
                     if order:
                         order["mss_idx"], mss["has_fvg"] = mss["idx"], True
                 swings = np.searchsorted(sw_at, j, side="right") - np.searchsorted(sw_idx, mss["idx"])
