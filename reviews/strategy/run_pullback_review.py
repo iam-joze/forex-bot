@@ -16,7 +16,7 @@ from strategy.pullback import prepare, scan
 from tools.plot import plot_structure
 
 PAIR = "EURUSD"
-DAYS = {"H1": 400, "M5": 300, "H4": 700, "M15": 600}
+DAYS = {"H1": 347, "M5": 347, "H4": 1041, "M15": 1041}
 TF_PAIRS = [("H1", "M5"), ("H4", "M15")]      # higher / lower timeframe, run side by side
 MAX_CHARTS = 30                  # trades charted per pair, spread evenly over the history
 OUTDIR = "logs/pullback"
