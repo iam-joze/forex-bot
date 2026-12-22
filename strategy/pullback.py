@@ -101,7 +101,7 @@ def _entry_fvg(fz, fib, m, j, lows, price, pip, qual, cost):
     return best
 
 
-def scan(H, M, pair):
+def scan(H, M, pair, rr=RR):
     """H, M = prepare(H1 candles), prepare(M5 candles). Returns one row per trade.
     attrs: "stats" (funnel) and "setups" (fib and POI bands of each setup that traded)."""
     pip = pair.pip_size
@@ -196,14 +196,14 @@ def scan(H, M, pair):
             if order and lo_[j] + cost[j] <= order["entry"]:
                 if j > busy or ALLOW_OVERLAP:
                     entry, dist = order["entry"], order["dist"]
-                    target = entry + RR * dist
+                    target = entry + rr * dist
                     sl, tp = sign * (entry - dist), sign * target
                     x, out = simulate(low, high, j, sign > 0, sl, tp, spread)
                     exit_price = sl if out == "SL" else tp if out == "TP" else np.nan
                     st["trades"] += 1
                     trades.append(dict(
                         time=tm[j], idx=j, direction=e.direction, entry=sign * entry, sl=sl, tp=tp,
-                        sl_pips=dist / pip, tp_pips=RR * dist / pip, rr=RR,
+                        sl_pips=dist / pip, tp_pips=rr * dist / pip, rr=rr,
                         exit_idx=x, outcome=out, exit_price=exit_price,
                         r=sign * (exit_price - sign * entry) / dist,
                         setup=q, poi_kind=active["kind"], poi_idx=active["idx"],
