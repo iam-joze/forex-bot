@@ -32,9 +32,9 @@ from tools.plot import plot_structure
 
 PAIR = "XAUUSD"
 TF = "M15"
-DAYS = 365
+DAYS = 1041
 MODE = "wicks"
-CHARTS = 12             # trades drawn, evenly spaced across the history
+CHARTS = 20             # trades drawn, evenly spaced across the history
 BEFORE = 15             # candles shown before the sweep
 AFTER = 15              # candles shown after the exit
 OPEN_SHOW = 40          # candles drawn after the fill for a trade still open at the end of the data
